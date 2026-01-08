@@ -1,5 +1,6 @@
 import streamlit as st
 import os
+import re
 
 from utils import (
     extract_text_from_pdf,
@@ -9,8 +10,23 @@ from utils import (
 
 from ingest import ingest_text
 from agents import qa_rag
-
 from semantic_cache import get_cached_answer, save_cache
+import base64
+
+def display_pdf(file_path):
+    with open(file_path, "rb") as f:
+        base64_pdf = base64.b64encode(f.read()).decode("utf-8")
+
+    pdf_display = f"""
+    <iframe
+        src="data:application/pdf;base64,{base64_pdf}"
+        width="100%"
+        height="650px"
+        type="application/pdf"
+    ></iframe>
+    """
+
+    st.markdown(pdf_display, unsafe_allow_html=True)
 
 
 # =====================
@@ -19,69 +35,95 @@ from semantic_cache import get_cached_answer, save_cache
 st.set_page_config(
     page_title="Book QA System (RAG + Mistral 7B)",
     page_icon="📘",
-    layout="centered"
+    layout="wide"
 )
 
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-# =====================
-# Title
-# =====================
-st.markdown("## 📘 Book Question Answering System")
-st.caption("RAG-based QA using Mistral 7B (Local, Offline, Semantic Cache)")
 
 # =====================
-# File Upload
+# Helper: highlight chunks
 # =====================
-uploaded_files = st.file_uploader(
-    "📤 Upload documents",
-    type=["txt", "pdf", "docx", "epub"],
-    accept_multiple_files=True
-)
-# =====================
-# Sync uploaded files with disk
-# =====================
+def highlight_chunks(full_text, chunks):
+    highlighted = full_text
 
-uploaded_names = set()
-if uploaded_files:
-    uploaded_names = {file.name for file in uploaded_files}
+    for chunk in chunks:
+        chunk = chunk.strip()
+        if not chunk:
+            continue
 
-disk_files = set(os.listdir(UPLOAD_DIR))
+        escaped = re.escape(chunk)
+        pattern = re.compile(escaped, re.IGNORECASE)
 
-# Files removed from uploader → delete from disk
-files_to_delete = disk_files - uploaded_names
+        highlighted = pattern.sub(
+            r"<mark style='background-color:#ffe066;'>\g<0></mark>",
+            highlighted
+        )
 
-for filename in files_to_delete:
-    file_path = os.path.join(UPLOAD_DIR, filename)
-    if os.path.isfile(file_path):
-        os.remove(file_path)
+    return highlighted
 
-if uploaded_files:
-    for file in uploaded_files:
-        file_path = os.path.join(UPLOAD_DIR, file.name)
-        with open(file_path, "wb") as f:
-            f.write(file.read())
-    st.success("✅ File uploaded successfully!")
 
 # =====================
-# Uploaded File List
+# Layout: 2 columns
 # =====================
-st.markdown("### 📂 Uploaded Files")
+left_col, right_col = st.columns(2)
 
-files = sorted(os.listdir(UPLOAD_DIR)) #= uploads đồng bộ thời gian thực
+# =====================
+# LEFT COLUMN – Controls
+# =====================
+with left_col:
+    st.markdown("## 📘 Book QA System")
+    st.caption("RAG-based Question Answering using **Mistral 7B (Local, Offline)**")
 
-if not files:
-    st.info("No files uploaded yet.")
-    selected_file = None
-else:
-    selected_file = st.selectbox(
-        "Select a file",
-        files
+    # ---------- Upload ----------
+    uploaded_files = st.file_uploader(
+        "📤 Upload documents",
+        type=["txt", "pdf", "docx", "epub"],
+        accept_multiple_files=True
     )
 
+    # ---------- Sync uploaded files with disk ----------
+    uploaded_names = set()
+    if uploaded_files:
+        uploaded_names = {file.name for file in uploaded_files}
+
+    disk_files = set(os.listdir(UPLOAD_DIR))
+    files_to_delete = disk_files - uploaded_names
+
+    for filename in files_to_delete:
+        file_path = os.path.join(UPLOAD_DIR, filename)
+        if os.path.isfile(file_path):
+            os.remove(file_path)
+
+    if uploaded_files:
+        for file in uploaded_files:
+            file_path = os.path.join(UPLOAD_DIR, file.name)
+            with open(file_path, "wb") as f:
+                f.write(file.read())
+        st.success("✅ File uploaded successfully!")
+
+    # ---------- File list ----------
+    st.markdown("### 📂 Uploaded Files")
+
+    files = sorted(os.listdir(UPLOAD_DIR))
+
+    if not files:
+        st.info("No files uploaded yet.")
+        selected_file = None
+    else:
+        selected_file = st.selectbox("Select a file", files)
+
+    # ---------- Question ----------
+    st.markdown("---")
+    question = st.text_input(
+        "❓ Enter your question",
+        placeholder="e.g. What is artificial intelligence?"
+    )
+
+
 # =====================
-# Load & Ingest File
+# Load selected file
 # =====================
 text = ""
 
@@ -101,58 +143,89 @@ if selected_file:
     if text.strip():
         ingest_text(text)
 
-        st.markdown("#### 📄 File Content Preview")
-        st.text_area(
-            label="",
-            value=text[:3000],
-            height=200,
-            disabled=True
-        )
 
 # =====================
-# Question Input
+# Run QA + Cache
 # =====================
-st.markdown("---")
+answer = None
+chunks = []
 
-question = st.text_input(
-    "❓ Enter your question",
-    placeholder="e.g. What is artificial intelligence?"
-)
+if question and selected_file and text.strip():
+    with left_col:
+        with st.spinner("Processing question..."):
 
-# =====================
-# Ask Button
-# =====================
-if question and selected_file:
-    with st.spinner("Processing question..."):
+            # 1️⃣ CHECK SEMANTIC CACHE
+            cached = get_cached_answer(selected_file, question)
 
-        # 1️⃣ CHECK SEMANTIC CACHE
-        cached = get_cached_answer(selected_file, question)
+            if cached:
+                answer = cached["answer"]
+                chunks = cached["chunks"]
+                similarity = cached["similarity"]
+            else:
+                # 2️⃣ RUN RAG
+                answer, chunks = qa_rag(question)
 
-        if cached:
-            answer = cached["answer"]
-            chunks = cached["chunks"]
-            similarity = cached["similarity"]
+                # 3️⃣ SAVE CACHE
+                save_cache(
+                    file_name=selected_file,
+                    question=question,
+                    answer=answer,
+                    chunks=chunks
+                )
 
-            st.success(f"⚡ Loaded from semantic cache (similarity = {similarity:.2f})")
-
-        else:
-            # 2️⃣ RUN RAG PIPELINE
-            answer, chunks = qa_rag(question)
-
-            # 3️⃣ SAVE TO CACHE
-            save_cache(
-                file_name=selected_file,
-                question=question,
-                answer=answer,
-                chunks=chunks
-            )
-
-        # 4️⃣ DISPLAY ANSWER
+        # ---------- Display Answer ----------
         st.markdown("### 📘 Answer")
-        st.write(answer)
+        st.success(answer)
 
-        # 5️⃣ DISPLAY SOURCES
-        with st.expander("📄 Retrieved Chunks"):
+        with st.expander("📄 Retrieved Chunks (RAG)"):
             for i, c in enumerate(chunks):
-                st.markdown(f"**Chunk {i+1}:** {c}")
+                st.markdown(f"**Chunk {i+1}:**")
+                st.write(c)
 
+
+# =====================
+# RIGHT COLUMN – Document Viewer + Highlight
+# =====================
+with right_col:
+    st.markdown("## 📄 Document Content")
+
+    if selected_file:
+        file_path = os.path.join(UPLOAD_DIR, selected_file)
+
+        # ===== PDF =====
+        if selected_file.endswith(".pdf"):
+            display_pdf(file_path)
+
+            if chunks:
+                with st.expander("📌 Retrieved Text (from PDF)"):
+                    for i, c in enumerate(chunks):
+                        st.markdown(f"**Chunk {i+1}:**")
+                        st.write(c)
+
+        # ===== NON-PDF =====
+        elif text:
+            if chunks:
+                highlighted_text = highlight_chunks(text, chunks)
+                st.markdown(
+                    f"""
+                    <div style="
+                        height: 650px;
+                        overflow-y: scroll;
+                        white-space: pre-wrap;
+                        padding: 12px;
+                        border: 1px solid #ddd;
+                        border-radius: 6px;
+                    ">
+                    {highlighted_text}
+                    """,
+                    unsafe_allow_html=True
+                )
+            else:
+                st.text_area(
+                    "",
+                    value=text,
+                    height=650,
+                    disabled=True
+                )
+        else:
+            st.info("No document selected.")
